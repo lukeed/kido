@@ -84,6 +84,7 @@ struct CliConfig {
     restrict: bool,
     hugepages: bool,
     isolation: IsolationProfile,
+    net_unix: Option<PathBuf>,
     gpu: bool,
     gpu_memory_mib: usize,
     gpu_bar_size: Option<u64>,
@@ -112,7 +113,7 @@ fn usage() -> ! {
          [--console-log PATH | --console PATH] [--console-max BYTES] [--pin-cpus LIST] \
          [--state-file PATH] [--control-sock PATH] [--ready-fd N] [--disk-sync full|none] \
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT] \
-         [--restrict] [--hugepages] [--isolation standard|strict] \
+         [--restrict | --net-unix PATH] [--hugepages] [--isolation standard|strict] \
          [--gpu] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
          [--gpu-worker PATH] [--gpu-trace PATH] \
          [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4] \
@@ -166,6 +167,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut restrict = false;
     let mut hugepages = false;
     let mut isolation = IsolationProfile::Standard;
+    let mut net_unix: Option<PathBuf> = None;
     let mut gpu = false;
     let mut gpu_memory_mib: usize = 0;
     let mut gpu_bar_size: Option<u64> = None;
@@ -302,6 +304,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 mac_explicit = true;
             }
             "--forward" => forwards.push(parse_forward(&val)?),
+            "--net-unix" => {
+                if !val.starts_with('/') {
+                    return Err(format!("bad --net-unix '{val}': not an absolute path"));
+                }
+                net_unix = Some(PathBuf::from(val));
+            }
             "--gpu-memory" => {
                 gpu_memory_mib = val
                     .parse::<usize>()
@@ -384,6 +392,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         if initrd.is_none() {
             return Err("--initrd is required".to_string());
         }
+    }
+    if restrict && net_unix.is_some() {
+        return Err("--restrict and --net-unix cannot be combined".to_string());
     }
     if cpus == 0 || cpus > 32 {
         return Err(format!("--cpus {cpus} out of range 1..=32"));
@@ -489,6 +500,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         restrict,
         hugepages,
         isolation,
+        net_unix,
         gpu,
         gpu_memory_mib,
         gpu_bar_size,
@@ -784,6 +796,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     }
     cfg.forwards = claim.forwards;
     cfg.restrict = claim.restrict;
+    cfg.net_unix = claim.net_unix;
     cfg.console_log = claim.console_log;
     cfg.console_max = claim.console_max;
     cfg.state_file = claim.state_file;
@@ -1028,6 +1041,7 @@ fn run_prepared_vm(
         net_mac,
         &cfg.forwards,
         cfg.restrict,
+        cfg.net_unix.clone(),
     )?;
 
     let spi_mux = SpiMux::new(vm.spi_backend());
@@ -1393,6 +1407,23 @@ mod tests {
         assert_eq!(cfg.forwards[0].proto, ForwardProto::Tcp);
         assert_eq!(cfg.forwards[1].proto, ForwardProto::Udp);
         assert!(cfg.restrict);
+    }
+
+    #[test]
+    fn cli_parses_net_unix_and_rejects_it_with_restrict() {
+        let args = |extra: &[&str]| {
+            ["kido-vmm", "--kernel", "/k", "--initrd", "/i"]
+                .iter()
+                .chain(extra)
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        };
+        let cfg = parse_args(args(&["--net-unix", "/run/proxy/net.sock"])).unwrap();
+        assert_eq!(cfg.net_unix, Some(PathBuf::from("/run/proxy/net.sock")));
+        assert!(!cfg.restrict);
+        assert_eq!(parse_args(args(&[])).unwrap().net_unix, None);
+        assert!(parse_args(args(&["--net-unix", "net.sock"])).is_err());
+        assert!(parse_args(args(&["--net-unix", "/n.sock", "--restrict"])).is_err());
     }
 
     #[test]

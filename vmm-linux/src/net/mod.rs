@@ -1,9 +1,12 @@
 mod poll;
+mod unix;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -41,6 +44,8 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FRAME_LEN: usize = 1514;
+const MAX_DNS_LOOKUPS: usize = 64;
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 const TOKEN_KIND_SHIFT: u32 = 60;
 const TOKEN_ID_MASK: u64 = (1u64 << TOKEN_KIND_SHIFT) - 1;
@@ -49,6 +54,7 @@ const KIND_TCP_FWD: u64 = 2 << TOKEN_KIND_SHIFT;
 const KIND_UDP_FWD: u64 = 3 << TOKEN_KIND_SHIFT;
 const KIND_TCP_CONN: u64 = 4 << TOKEN_KIND_SHIFT;
 const KIND_UDP_OUT: u64 = 5 << TOKEN_KIND_SHIFT;
+const KIND_DNS_UNIX: u64 = 6 << TOKEN_KIND_SHIFT;
 const TOKEN_KIND_MASK: u64 = 0xfu64 << TOKEN_KIND_SHIFT;
 
 const TOKEN_WAKE: u64 = KIND_WAKE;
@@ -327,6 +333,85 @@ impl Device for VirtioPhy {
     }
 }
 
+enum HostStream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl HostStream {
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.peek(buf),
+            Self::Unix(s) => {
+                let n = unsafe {
+                    libc::recv(
+                        s.as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        libc::MSG_PEEK,
+                    )
+                };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }
+        }
+    }
+}
+
+impl AsRawFd for HostStream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(s) => s.as_raw_fd(),
+            Self::Unix(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+impl Read for HostStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HostStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+struct DnsLookup {
+    stream: UnixStream,
+    guest_ip: Ipv4Addr,
+    guest_port: u16,
+    query: Vec<u8>,
+    end: usize,
+    answer: Vec<u8>,
+    since: StdInstant,
+}
+
 struct TcpForwardListener {
     spec: ForwardSpec,
     listener: TcpListener,
@@ -341,7 +426,7 @@ struct TcpSession {
     token: u64,
     handle: SocketHandle,
     is_inbound: bool,
-    host: Option<TcpStream>,
+    host: Option<HostStream>,
     host_fd: RawFd,
     host_connecting: bool,
     connecting_since: Option<StdInstant>,
@@ -378,7 +463,10 @@ pub struct NetEngine {
     channel: Arc<NetChannel>,
     guest_mac: [u8; 6],
     restrict: bool,
+    unix: Option<PathBuf>,
     dns_upstreams: Vec<Ipv4Addr>,
+    dns_lookups: HashMap<u64, DnsLookup>,
+    next_dns_seq: u64,
     start_instant: StdInstant,
     paused_total: Duration,
     connect_timeout: Duration,
@@ -412,6 +500,7 @@ impl NetEngine {
         guest_mac: [u8; 6],
         forwards: &[ForwardSpec],
         restrict: bool,
+        unix: Option<PathBuf>,
     ) -> Result<Self, String> {
         let wakeup = Wakeup::new().map_err(|e| format!("create net wakeup fd: {e}"))?;
         let mut poller = Poller::new().map_err(|e| format!("create net poller: {e}"))?;
@@ -505,7 +594,10 @@ impl NetEngine {
             channel,
             guest_mac,
             restrict,
+            unix,
             dns_upstreams: read_resolv_conf_ipv4(),
+            dns_lookups: HashMap::new(),
+            next_dns_seq: 1,
             start_instant,
             paused_total: Duration::ZERO,
             connect_timeout: TCP_CONNECT_TIMEOUT,
@@ -712,6 +804,7 @@ impl NetEngine {
                 }
                 KIND_TCP_CONN => self.handle_tcp_host_event(ev),
                 KIND_UDP_OUT => self.recv_udp_outbound_reply(ev.token),
+                KIND_DNS_UNIX => self.read_dns_answer(ev.token),
                 _ => {}
             }
         }
@@ -819,6 +912,31 @@ impl NetEngine {
                                 );
                                 return;
                             }
+                            if let Some(path) = self.unix.clone() {
+                                let opened =
+                                    unix::connect(&path, dst_ip, dst_port).is_ok_and(|s| {
+                                        self.register_outbound_tcp(
+                                            src_ip,
+                                            src_port,
+                                            dst_ip,
+                                            dst_port,
+                                            HostStream::Unix(s),
+                                            true,
+                                            seq.wrapping_add(1),
+                                            frame,
+                                        )
+                                    });
+                                if !opened {
+                                    self.emit_tcp_rst(
+                                        dst_ip,
+                                        dst_port,
+                                        src_ip,
+                                        src_port,
+                                        seq.wrapping_add(1),
+                                    );
+                                }
+                                return;
+                            }
                             let connect_target = if dst_ip == DNS_IP && dst_port == 53 {
                                 self.dns_upstreams.first().copied().map(|ip| (ip, 53))
                             } else if is_blocked_outbound_ip(dst_ip) {
@@ -919,7 +1037,7 @@ impl NetEngine {
                     token,
                     handle,
                     is_inbound: true,
-                    host: Some(stream),
+                    host: Some(HostStream::Tcp(stream)),
                     host_fd,
                     host_connecting: false,
                     connecting_since: None,
@@ -960,7 +1078,7 @@ impl NetEngine {
             src_port,
             dst_ip,
             dst_port,
-            stream,
+            HostStream::Tcp(stream),
             connecting,
             rst_ack,
             syn_frame,
@@ -974,11 +1092,16 @@ impl NetEngine {
         src_port: u16,
         dst_ip: Ipv4Addr,
         dst_port: u16,
-        stream: TcpStream,
+        stream: HostStream,
         connecting: bool,
         rst_ack: i32,
         syn_frame: Vec<u8>,
     ) -> bool {
+        if matches!(stream, HostStream::Unix(_))
+            && self.outbound_tcp_count() >= MAX_OUTBOUND_TCP_SESSIONS
+        {
+            return false;
+        }
         let mut sock = Self::new_smol_tcp_socket();
         if !connecting {
             let listen_ep = IpEndpoint::new(IpAddress::Ipv4(smol_ipv4(dst_ip)), dst_port);
@@ -988,7 +1111,10 @@ impl NetEngine {
         }
         let token = self.alloc_tcp_token();
         let host_fd = stream.as_raw_fd();
-        let interest = if connecting { EV_WRITE } else { EV_READ };
+        let interest = match (&stream, connecting) {
+            (HostStream::Tcp(_), true) => EV_WRITE,
+            _ => EV_READ,
+        };
         if self.poller.register(host_fd, token, interest).is_err() {
             return false;
         }
@@ -1042,10 +1168,21 @@ impl NetEngine {
             let Some(sess) = self.tcp_sessions.get_mut(&ev.token) else {
                 return;
             };
-            if sess.host_connecting && (ev.writable || ev.hup_or_err) {
-                let err = get_socket_error(sess.host_fd);
+            let unix = matches!(sess.host, Some(HostStream::Unix(_)));
+            if sess.host_connecting && (unix || ev.writable || ev.hup_or_err) {
+                let connected = match sess.host.as_mut() {
+                    Some(HostStream::Unix(stream)) => {
+                        let mut verdict = [0u8; 1];
+                        match stream.read(&mut verdict) {
+                            Ok(1) => verdict[0] == unix::ACCEPT,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                            _ => false,
+                        }
+                    }
+                    _ => get_socket_error(sess.host_fd) == 0,
+                };
                 let sock = self.sockets.get_mut::<TcpSocket>(sess.handle);
-                if err == 0 {
+                if connected {
                     sess.host_connecting = false;
                     sess.connecting_since = None;
                     if let (Some((_, _, dst_ip, dst_port)), Some((syn_frame, _))) =
@@ -1505,6 +1642,13 @@ impl NetEngine {
             return;
         }
 
+        if self.unix.is_some() {
+            if dst_ip == DNS_IP && dst_port == 53 {
+                self.lookup_unix(src_ip, src_port, payload);
+            }
+            return;
+        }
+
         let is_dns = dst_ip == DNS_IP && dst_port == 53;
         let targets: Vec<SocketAddrV4> = if is_dns {
             self.dns_upstreams
@@ -1651,8 +1795,94 @@ impl NetEngine {
         }
     }
 
+    fn lookup_unix(&mut self, guest_ip: Ipv4Addr, guest_port: u16, query: &[u8]) {
+        let Some(parsed) = unix::parse_query(query) else {
+            return;
+        };
+        let (Some(name), Some(path)) = (parsed.name, self.unix.as_ref()) else {
+            let reply = unix::reply(query, parsed.end, parsed.rcode, &[]);
+            self.emit_udp_frame(DNS_IP, 53, guest_ip, guest_port, &reply);
+            return;
+        };
+        let stream = if self.dns_lookups.len() < MAX_DNS_LOOKUPS {
+            unix::lookup(path, &name).ok()
+        } else {
+            None
+        };
+        let token = KIND_DNS_UNIX | (self.next_dns_seq & TOKEN_ID_MASK);
+        let registered =
+            stream.filter(|s| self.poller.register(s.as_raw_fd(), token, EV_READ).is_ok());
+        let Some(stream) = registered else {
+            let reply = unix::reply(query, parsed.end, unix::RCODE_SERVFAIL, &[]);
+            self.emit_udp_frame(DNS_IP, 53, guest_ip, guest_port, &reply);
+            return;
+        };
+        self.next_dns_seq += 1;
+        self.dns_lookups.insert(
+            token,
+            DnsLookup {
+                stream,
+                guest_ip,
+                guest_port,
+                query: query.to_vec(),
+                end: parsed.end,
+                answer: Vec::new(),
+                since: StdInstant::now(),
+            },
+        );
+    }
+
+    fn read_dns_answer(&mut self, token: u64) {
+        let Some(lookup) = self.dns_lookups.get_mut(&token) else {
+            return;
+        };
+        let mut buf = [0u8; 256];
+        let line = loop {
+            match lookup.stream.read(&mut buf) {
+                Ok(0) => break None,
+                Ok(n) => {
+                    lookup.answer.extend_from_slice(&buf[..n]);
+                    if let Some(at) = lookup.answer.iter().position(|&b| b == b'\n') {
+                        break Some(lookup.answer[..at].to_vec());
+                    }
+                    if lookup.answer.len() > unix::MAX_ANSWER {
+                        break None;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(_) => break None,
+            }
+        };
+        let addrs = line.as_deref().and_then(unix::parse_answer);
+        let rcode = match &addrs {
+            Some(a) if a.is_empty() => unix::RCODE_NXDOMAIN,
+            Some(_) => unix::RCODE_OK,
+            None => unix::RCODE_SERVFAIL,
+        };
+        self.finish_dns_lookup(token, rcode, &addrs.unwrap_or_default());
+    }
+
+    fn finish_dns_lookup(&mut self, token: u64, rcode: u8, addrs: &[Ipv4Addr]) {
+        let Some(lookup) = self.dns_lookups.remove(&token) else {
+            return;
+        };
+        self.poller.deregister(lookup.stream.as_raw_fd());
+        let reply = unix::reply(&lookup.query, lookup.end, rcode, addrs);
+        self.emit_udp_frame(DNS_IP, 53, lookup.guest_ip, lookup.guest_port, &reply);
+    }
+
     fn gc_udp_sessions(&mut self) {
         let now = StdInstant::now();
+        let stale: Vec<u64> = self
+            .dns_lookups
+            .iter()
+            .filter(|(_, l)| now.duration_since(l.since) > DNS_LOOKUP_TIMEOUT)
+            .map(|(&t, _)| t)
+            .collect();
+        for token in stale {
+            self.finish_dns_lookup(token, unix::RCODE_SERVFAIL, &[]);
+        }
         let expired_in: Vec<u16> = self
             .udp_inbound_by_ephem
             .iter()
@@ -2118,7 +2348,7 @@ mod tests {
     #[test]
     fn arp_and_dhcp_offer_ack_nak_work() {
         let ch = NetChannel::new();
-        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], true).unwrap();
+        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], true, None).unwrap();
         let mut ev = Vec::new();
         let mut tx = Vec::new();
         let mut gc = StdInstant::now();
@@ -2226,7 +2456,8 @@ mod tests {
     fn udp_forward_echo_roundtrip() {
         let ch = NetChannel::new();
         let fwd = parse_forward("udp:127.0.0.1:0:9999").unwrap();
-        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[fwd], true).unwrap();
+        let mut eng =
+            NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[fwd], true, None).unwrap();
         let host_port = eng.bound_udp_port(0).unwrap();
 
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2277,7 +2508,8 @@ mod tests {
     #[test]
     fn outbound_udp_connects_and_drops_spoofed_peer() {
         let ch = NetChannel::new();
-        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false).unwrap();
+        let mut eng =
+            NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false, None).unwrap();
 
         let genuine = UdpSocket::bind("127.0.0.1:0").unwrap();
         let genuine_port = genuine.local_addr().unwrap().port();
@@ -2331,7 +2563,8 @@ mod tests {
     #[test]
     fn outbound_einprogress_tcp_connect_and_timeout_rst() {
         let ch = NetChannel::new();
-        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false).unwrap();
+        let mut eng =
+            NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false, None).unwrap();
         let mut ev = Vec::new();
         let mut tx = Vec::new();
         let mut gc = StdInstant::now();
@@ -2353,7 +2586,7 @@ mod tests {
             51234,
             remote_ip,
             80,
-            stream,
+            HostStream::Tcp(stream),
             true,
             1001,
             syn_frame.clone(),
@@ -2397,7 +2630,7 @@ mod tests {
             51235,
             remote_ip,
             443,
-            tstream,
+            HostStream::Tcp(tstream),
             true,
             2001,
             timeout_syn,
@@ -2425,7 +2658,8 @@ mod tests {
     #[test]
     fn bad_checksum_syn_does_not_leak_session_and_tokens_tagged() {
         let ch = NetChannel::new();
-        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false).unwrap();
+        let mut eng =
+            NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false, None).unwrap();
         let mut bad_syn = make_tcp_syn_eth(GUEST_IP, 52000, Ipv4Addr::new(1, 1, 1, 1), 80, 10);
         let last = bad_syn.len() - 1;
         bad_syn[last] ^= 0xff;
@@ -2440,11 +2674,142 @@ mod tests {
         assert_ne!(tok, utok);
     }
 
+    fn unix_listener(tag: &str) -> (std::path::PathBuf, std::os::unix::net::UnixListener) {
+        let dir = std::env::temp_dir().join(format!("kido-net-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("net.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        (path, listener)
+    }
+
+    fn answer_one(listener: std::os::unix::net::UnixListener, reply: &'static [u8]) -> thread::JoinHandle<String> {
+        thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            while peer.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
+                line.push(byte[0]);
+            }
+            peer.write_all(reply).unwrap();
+            String::from_utf8(line).unwrap()
+        })
+    }
+
+    fn step_until(
+        eng: &mut NetEngine,
+        ch: &NetChannel,
+        found: impl Fn(&[u8]) -> bool,
+    ) -> Option<Vec<u8>> {
+        let (mut ev, mut tx, mut gc) = (Vec::new(), Vec::new(), StdInstant::now());
+        let deadline = StdInstant::now() + Duration::from_secs(3);
+        while StdInstant::now() < deadline {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            while let Some(frame) = ch.pop_rx_for_guest() {
+                if found(&frame) {
+                    return Some(frame);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    fn tcp_flags(frame: &[u8]) -> Option<(bool, bool, bool)> {
+        let eth = EthernetFrame::new_checked(frame).ok()?;
+        let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
+        let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+        Some((tcp.syn(), tcp.ack(), tcp.rst()))
+    }
+
+    #[test]
+    fn net_unix_hands_connections_to_the_socket_which_accepts_or_refuses() {
+        let ch = NetChannel::new();
+        let (path, listener) = unix_listener("tcp");
+        let mut eng =
+            NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false, Some(path)).unwrap();
+
+        let server = answer_one(listener.try_clone().unwrap(), b"-");
+        let remote = Ipv4Addr::new(10, 1, 2, 3);
+        ch.push_tx_from_guest(make_tcp_syn_eth(GUEST_IP, 50001, remote, 22, 100));
+        let rst = step_until(&mut eng, &ch, |f| tcp_flags(f).is_some_and(|t| t.2));
+        assert!(rst.is_some(), "a refused connection resets the guest");
+        assert_eq!(server.join().unwrap(), "connect 10.1.2.3 22");
+
+        let server = answer_one(listener, b"+");
+        let remote = Ipv4Addr::new(93, 184, 216, 34);
+        ch.push_tx_from_guest(make_tcp_syn_eth(GUEST_IP, 50002, remote, 443, 200));
+        let syn_ack = step_until(&mut eng, &ch, |f| tcp_flags(f) == Some((true, true, false)));
+        assert!(syn_ack.is_some(), "an accepted connection answers the guest's SYN");
+        assert_eq!(server.join().unwrap(), "connect 93.184.216.34 443");
+    }
+
+    #[test]
+    fn net_unix_answers_dns_from_the_socket_and_drops_other_udp() {
+        let ch = NetChannel::new();
+        let (path, listener) = unix_listener("dns");
+        let mut eng =
+            NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false, Some(path)).unwrap();
+        let server = answer_one(listener, b"198.18.0.7\n");
+
+        let query = |name: &str, qtype: u16| {
+            let mut q = vec![0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in name.split('.') {
+                q.push(label.len() as u8);
+                q.extend_from_slice(label.as_bytes());
+            }
+            q.extend_from_slice(&[0, (qtype >> 8) as u8, qtype as u8, 0, 1]);
+            q
+        };
+        let udp_payload = |frame: &[u8]| -> Option<Vec<u8>> {
+            let eth = EthernetFrame::new_checked(frame).ok()?;
+            let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
+            let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+            (udp.src_port() == 53).then(|| udp.payload().to_vec())
+        };
+        let send = |q: &[u8]| {
+            ch.push_tx_from_guest(make_udp_eth(
+                DEFAULT_GUEST_MAC,
+                ROUTER_MAC,
+                GUEST_IP,
+                5353,
+                DNS_IP,
+                53,
+                q,
+            ));
+        };
+
+        send(&[0u8; 4]);
+        ch.push_tx_from_guest(make_udp_eth(
+            DEFAULT_GUEST_MAC,
+            ROUTER_MAC,
+            GUEST_IP,
+            5000,
+            Ipv4Addr::new(8, 8, 8, 8),
+            53,
+            &query("direct.example", 1),
+        ));
+        send(&query("c2.example.test", 28));
+        let empty = step_until(&mut eng, &ch, |f| udp_payload(f).is_some()).unwrap();
+        let empty = udp_payload(&empty).unwrap();
+        assert_eq!(u16::from_be_bytes([empty[2], empty[3]]), 0x8180);
+        assert_eq!(u16::from_be_bytes([empty[6], empty[7]]), 0);
+
+        send(&query("c2.example.test", 1));
+        let answer = step_until(&mut eng, &ch, |f| udp_payload(f).is_some()).unwrap();
+        let answer = udp_payload(&answer).unwrap();
+        assert_eq!(&answer[0..2], &[0xab, 0xcd]);
+        assert_eq!(u16::from_be_bytes([answer[6], answer[7]]), 1);
+        assert_eq!(&answer[answer.len() - 4..], &[198, 18, 0, 7]);
+        assert_eq!(server.join().unwrap(), "lookup c2.example.test");
+    }
+
     #[test]
     fn restrict_denies_outbound_tcp_with_rst_and_tcp_forward_echo_half_close_works() {
         let ch = NetChannel::new();
         let fwd = parse_forward("tcp:127.0.0.1:0:1023").unwrap();
-        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[fwd], true).unwrap();
+        let mut eng =
+            NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[fwd], true, None).unwrap();
         let host_port = eng.bound_tcp_port(0).unwrap();
 
         let mut ev = Vec::new();
@@ -2536,7 +2901,8 @@ mod tests {
     fn half_closed_large_host_response_over_128kib_delivers_all_bytes() {
         let ch = NetChannel::new();
         let fwd = parse_forward("tcp:127.0.0.1:0:1023").unwrap();
-        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[fwd], true).unwrap();
+        let mut eng =
+            NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[fwd], true, None).unwrap();
         let host_port = eng.bound_tcp_port(0).unwrap();
 
         let payload_len = 192 * 1024usize;

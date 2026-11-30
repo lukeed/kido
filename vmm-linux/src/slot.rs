@@ -35,6 +35,7 @@ pub struct SlotClaim {
     pub mac: Option<[u8; 6]>,
     pub forwards: Vec<ForwardSpec>,
     pub restrict: bool,
+    pub net_unix: Option<PathBuf>,
     pub console_log: Option<PathBuf>,
     pub console_max: u64,
     pub state_file: Option<PathBuf>,
@@ -129,6 +130,7 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
         mac: None,
         forwards: Vec::new(),
         restrict: false,
+        net_unix: None,
         console_log: None,
         console_max: default_console_max,
         state_file: None,
@@ -191,6 +193,12 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
             "mac" => claim.mac = Some(parse_mac(v)?),
             "forward" => claim.forwards.push(parse_forward(v)?),
             "restrict" => claim.restrict = parse_bool01(k, v)?,
+            "net_unix" => {
+                if !v.starts_with('/') {
+                    return Err(format!("bad net_unix '{v}': not an absolute path"));
+                }
+                claim.net_unix = Some(PathBuf::from(v));
+            }
             "console_log" => claim.console_log = Some(PathBuf::from(v)),
             "console_max" => {
                 claim.console_max = v
