@@ -21,7 +21,7 @@ func ctrFork(ctx context.Context, args []string) int {
 	var ports ctrList
 	fs.Var(&ports, "p", "publish a port: [IP:]HOST:GUEST[/tcp|udp] (host IP defaults to 127.0.0.1)")
 	fs.Var(&ports, "publish", "publish a port: [IP:]HOST:GUEST[/tcp|udp]")
-	network := fs.String("network", "", "network for the forked container (default, none, or a user network on vz)")
+	network := fs.String("network", "", "network for the forked container (default, none, unix:PATH on kvm, or a user network on vz)")
 	autoRemove := fs.Bool("rm", false, "remove the container when it exits (routes --disk-mode=auto to ephemeral)")
 	noDaemon := fs.Bool("no-daemon", false, "bypass the kido-d slot pool and launch kido-vmm directly")
 	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")

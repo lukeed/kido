@@ -801,7 +801,10 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 	default:
 		targetNet = opts.Network
 	}
-	if targetNet != "" && targetNet != NetworkNone {
+	if err := checkUnixNetwork(targetNet, snap.Backend); err != nil {
+		return nil, err
+	}
+	if _, unix := UnixNetworkPath(targetNet); targetNet != "" && targetNet != NetworkNone && !unix {
 		if snap.Backend != backendVZ {
 			return nil, fmt.Errorf("--network %s: user networks require the vz backend; the kvm backend supports default and none", targetNet)
 		}

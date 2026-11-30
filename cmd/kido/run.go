@@ -120,7 +120,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	user := fs.String("u", "", "user name or uid[:gid]")
 	fs.StringVar(user, "user", "", "user name or uid[:gid]")
 	cpus := fs.Int("cpus", 0, "virtual CPUs (default 2)")
-	network := fs.String("network", "", "a network from 'kido network create' (vz backend), or none: no outside access (published ports still work)")
+	network := fs.String("network", "", "a network from 'kido network create' (vz backend), none: no outside access (published ports still work), or unix:PATH (kvm backend): TCP connections and DNS lookups go to the socket at PATH")
 	memory := fs.String("memory", "", "memory in MB, or with an m/g suffix (default 1024)")
 	fs.StringVar(memory, "m", "", "memory (same as --memory)")
 	gpu := fs.Bool("gpu", false, "enable Metal GPU passthrough (vz backend on macOS 27+ or kvm backend on Linux)")

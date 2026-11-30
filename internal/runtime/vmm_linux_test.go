@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/kido-sh/kido/internal/engine"
@@ -124,6 +125,39 @@ func TestKVMBootArgs(t *testing.T) {
 		if !slices.Contains(flagArgs, want) {
 			t.Errorf("kvmBootArgs(gpu flag) missing %q in %v", want, flagArgs)
 		}
+	}
+}
+
+func TestKVMArgsForUnixNetwork(t *testing.T) {
+	info := &Info{ID: "a1b2c3d4e5f6", CPUs: 2, MemoryMB: 1024, Network: "unix:/run/proxy/net.sock"}
+	boot := kvmBootArgs(info, "/img", "02:dc:72:a1:b2:c3", 41234, nil, nil, false)
+	restore := kvmRestoreArgs(info, "/snap", "02:dc:72:a1:b2:c3", 41234, nil, nil, false, 0)
+	for name, args := range map[string][]string{"boot": boot, "restore": restore} {
+		at := slices.Index(args, "--net-unix")
+		if at < 0 || args[at+1] != "/run/proxy/net.sock" {
+			t.Errorf("%s args lack --net-unix /run/proxy/net.sock: %v", name, args)
+		}
+		if slices.Contains(args, "--restrict") {
+			t.Errorf("%s args restrict a unix network: %v", name, args)
+		}
+		if !slices.Contains(args, "tcp:127.0.0.1:41234:10.0.2.15:1023") {
+			t.Errorf("%s args lack the agent forward: %v", name, args)
+		}
+	}
+	payload, err := formatSlotClaimPayload(SlotClaimRPC{Op: "claim", NetUnix: "/run/proxy/net.sock"}, false)
+	if err != nil || !strings.Contains(payload, "net_unix=/run/proxy/net.sock\n") {
+		t.Errorf("slot claim lacks net_unix: %q %v", payload, err)
+	}
+	for _, bad := range []string{"unix:net.sock", "unix:/run/../net.sock", "unix:"} {
+		if err := checkUnixNetwork(bad, backendKVM); err == nil {
+			t.Errorf("checkUnixNetwork(%q) accepted a bad path", bad)
+		}
+	}
+	if err := checkUnixNetwork("unix:/run/proxy/net.sock", backendVZ); err == nil {
+		t.Error("checkUnixNetwork accepted the vz backend")
+	}
+	if err := checkUnixNetwork("unix:/run/proxy/net.sock", backendKVM); err != nil {
+		t.Errorf("checkUnixNetwork: %v", err)
 	}
 }
 

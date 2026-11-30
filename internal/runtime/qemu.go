@@ -183,7 +183,10 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.Network == "default" || opts.Network == "bridge" {
 		opts.Network = ""
 	}
-	if opts.Network != "" && opts.Network != NetworkNone {
+	if err := checkUnixNetwork(opts.Network, r.Backend); err != nil {
+		return nil, err
+	}
+	if _, unix := UnixNetworkPath(opts.Network); opts.Network != "" && opts.Network != NetworkNone && !unix {
 		if r.Backend != backendVZ {
 			name := "QEMU"
 			if r.Backend == backendKVM {

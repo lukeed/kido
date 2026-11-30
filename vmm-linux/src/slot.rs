@@ -427,6 +427,14 @@ mod tests {
     }
 
     #[test]
+    fn slot_claim_carries_net_unix() {
+        let claim = parse_slot_claim("CLAIM\nnet_unix=/run/proxy/net.sock\nEND\n", 1024).unwrap();
+        assert_eq!(claim.net_unix, Some(PathBuf::from("/run/proxy/net.sock")));
+        assert_eq!(parse_slot_claim("CLAIM\nEND\n", 1024).unwrap().net_unix, None);
+        assert!(parse_slot_claim("CLAIM\nnet_unix=net.sock\nEND\n", 1024).is_err());
+    }
+
+    #[test]
     fn slot_claim_rejects_malformed_and_fd_mismatch() {
         assert!(parse_slot_claim("BAD\nEND\n", 1024).is_err());
         assert!(parse_slot_claim("CLAIM\ndisk_mode=bogus\nEND\n", 1024).is_err());

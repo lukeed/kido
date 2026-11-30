@@ -265,6 +265,9 @@ func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, m
 	if info.Network == NetworkNone {
 		args = append(args, "--restrict")
 	}
+	if path, ok := UnixNetworkPath(info.Network); ok {
+		args = append(args, "--net-unix", path)
+	}
 	if info.GPU {
 		args = append(args, "--gpu")
 		if info.GPUMemoryMB > 0 {

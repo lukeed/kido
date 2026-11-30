@@ -103,6 +103,7 @@ type SlotClaimRPC struct {
 	MAC           string          `json:"mac,omitempty"`
 	Forwards      []string        `json:"forwards,omitempty"`
 	Restrict      bool            `json:"restrict,omitempty"`
+	NetUnix       string          `json:"netUnix,omitempty"`
 	ConsoleLog    string          `json:"consoleLog,omitempty"`
 	StateFile     string          `json:"stateFile,omitempty"`
 	ControlSock   string          `json:"controlSock,omitempty"`
@@ -694,6 +695,9 @@ func formatSlotClaimPayload(req SlotClaimRPC, hasHotset bool) (string, error) {
 	}
 	if req.Restrict {
 		b.WriteString("restrict=1\n")
+	}
+	if err := writeKV("net_unix", req.NetUnix); err != nil {
+		return "", err
 	}
 	if err := writeKV("console_log", req.ConsoleLog); err != nil {
 		return "", err

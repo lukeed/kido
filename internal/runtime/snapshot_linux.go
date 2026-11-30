@@ -120,6 +120,9 @@ func kvmRestoreArgs(info *Info, snapDir, mac string, agentPort int, pinCPUs []in
 	if info.Network == NetworkNone {
 		args = append(args, "--restrict")
 	}
+	if path, ok := UnixNetworkPath(info.Network); ok {
+		args = append(args, "--net-unix", path)
+	}
 	if info.Hugepages {
 		args = append(args, "--hugepages")
 	}
@@ -229,6 +232,9 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 			Hugepages:     info.Hugepages,
 			Isolation:     info.Isolation,
 			ExtraDisks:    info.ExtraDisks,
+		}
+		if path, ok := UnixNetworkPath(info.Network); ok {
+			claimReq.NetUnix = path
 		}
 		if info.DiskMode == DiskModeEphemeral {
 			claimReq.DiskBase = info.DiskBase

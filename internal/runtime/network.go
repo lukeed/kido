@@ -33,6 +33,29 @@ import (
 // it, nothing else does.
 const NetworkNone = "none"
 
+// networkUnixPrefix names a kvm network that hands the guest's TCP connections and DNS lookups to
+// the process listening on a Unix socket: unix:/abs/path.sock (docs/usage.md).
+const networkUnixPrefix = "unix:"
+
+// UnixNetworkPath is the socket path of a unix:PATH network.
+func UnixNetworkPath(network string) (string, bool) {
+	return strings.CutPrefix(network, networkUnixPrefix)
+}
+
+func checkUnixNetwork(network, backend string) error {
+	path, ok := UnixNetworkPath(network)
+	if !ok {
+		return nil
+	}
+	if backend != backendKVM {
+		return fmt.Errorf("--network %s: unix networks need the kvm backend (ARM64 Linux)", network)
+	}
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsAny(path, "\x00\n") {
+		return fmt.Errorf("--network %s: the socket path must be absolute and clean", network)
+	}
+	return nil
+}
+
 var (
 	ErrNoNetwork     = errors.New("no such network")
 	reservedNetworks = map[string]bool{NetworkNone: true, "default": true, "bridge": true, "host": true}
